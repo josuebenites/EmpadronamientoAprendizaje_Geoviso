@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import html
 import inspect
+import json
 import math
 import os
 import re
@@ -216,6 +217,17 @@ def centros_zonas(ubigeo: str) -> dict[str, tuple[float, float]]:
 def centros_manzanas(uri: str, id_zona: str, bounds: tuple) -> list[tuple[float, float, str]]:
     mz = manzanas_de_zona(uri, id_zona, bounds)
     return [(*_punto_central(g), str(t)) for g, t in zip(mz.geometry, mz["MANZANA"])]
+
+
+class _JS(folium.MacroElement):
+    """Código JavaScript propio dentro del mapa. streamlit-folium solo ejecuta los MacroElement
+    (no los scripts sueltos), por eso se usa esta clase y no folium.Element."""
+    _template = folium.elements.Template("{% macro script(this, kwargs) %}{{ this.code }}{% endmacro %}")
+
+    def __init__(self, code: str):
+        super().__init__()
+        self._name = "JS"
+        self.code = code
 
 
 def etiqueta_mapa(texto: str, clase: str, lat: float, lon: float) -> folium.Marker:
@@ -438,6 +450,83 @@ except FileNotFoundError:
 Z["dengue"] = (Z["ID_ZONA"].map(dengue.casos_por_zona(DENG, ubigeo)).fillna(0).astype(int)
                if DENG is not None else 0)
 
+# Capas de interés (comedores, ollas, colegios, parroquias, parques, mercados) e ingreso (estratos INEI).
+# Se generan con preparar_capas.py a partir de 02_Despliegue_manzanas/01_Data.
+@st.cache_data(show_spinner=False)
+def _capas_interes(ubigeo_: str, mtime_csv: float) -> pd.DataFrame | None:
+    f = BASE / "data" / "capas_interes.csv"
+    if not f.exists():
+        return None
+    d = pd.read_csv(f)
+    area = DIST.loc[DIST["UBIGEO"] == ubigeo_, "geometry"].iloc[0].buffer(0.003)  # ~300 m de margen
+    g = gpd.GeoDataFrame(d, geometry=gpd.points_from_xy(d["lon"], d["lat"]), crs=4326)
+    return pd.DataFrame(g[g.within(area)].drop(columns="geometry")).reset_index(drop=True)
+
+
+@st.cache_data(show_spinner=False)
+def _estratos_zona(mtime_csv: float) -> pd.DataFrame | None:
+    f = BASE / "data" / "estratos_zona.csv"
+    return pd.read_csv(f, dtype={"ID_ZONA": str, "UBIGEO": str}) if f.exists() else None
+
+
+def _mt(nombre: str) -> float:
+    f = BASE / "data" / nombre
+    return f.stat().st_mtime if f.exists() else 0.0
+
+
+CAPAS = _capas_interes(ubigeo, _mt("capas_interes.csv"))
+EZ = _estratos_zona(_mt("estratos_zona.csv"))
+Z["pct_e1"] = Z["ID_ZONA"].map(EZ.set_index("ID_ZONA")["pct_pob_estrato1"]) if EZ is not None else float("nan")
+Z["hogares"] = Z["ID_ZONA"].map(EZ.set_index("ID_ZONA")["hogares"]) if EZ is not None else float("nan")
+Z["n_comedor"] = Z["n_olla"] = 0
+if CAPAS is not None and len(CAPAS):
+    _pc = CAPAS[CAPAS["tipo"].isin(["Comedor popular", "Olla común"])]
+    _gp = gpd.GeoDataFrame(_pc, geometry=gpd.points_from_xy(_pc["lon"], _pc["lat"]), crs=4326)
+    _j = gpd.sjoin(_gp, Z[["ID_ZONA", "geometry"]], predicate="within")
+    Z["n_comedor"] = Z["ID_ZONA"].map(_j[_j["tipo"] == "Comedor popular"].groupby("ID_ZONA").size()).fillna(0).astype(int)
+    Z["n_olla"] = Z["ID_ZONA"].map(_j[_j["tipo"] == "Olla común"].groupby("ID_ZONA").size()).fillna(0).astype(int)
+
+# Estilo de las capas (colores del mapa de grid de IPA: comedor naranja, olla amarilla)
+ESTILO_POI = {   # tipo: (color, nombre, encendida al abrir, icono)
+    "Comedor popular": ("#FF7F00", "Comedores populares", True, "🍽️"),
+    "Olla común": ("#FFE600", "Ollas comunes", True, "🍲"),
+    "Colegio": ("#8fc7ee", "Colegios", False, "🏫"),
+    "Parroquia / iglesia": ("#c9b3e6", "Parroquias e iglesias", False, "⛪"),
+    "Parque": ("#a6dba0", "Parques", False, "🌳"),
+    "Mercado": ("#d9b8a6", "Mercados", False, "🛒"),
+}
+# Nivel de ingreso por manzana (planos estratificados INEI 2020): misma paleta del visor del INEI
+COLOR_ESTRATO = {1: "#F58C8C", 2: "#BBA27C", 3: "#FFD58A", 4: "#F2F27F", 5: "#E57FF2"}
+NOMBRE_ESTRATO = {1: "Bajo", 2: "Medio Bajo", 3: "Medio", 4: "Medio Alto", 5: "Alto"}
+# Casos de dengue por zona: (tope inclusivo, etiqueta, color). 0 casos = sin relleno.
+ESCALA_DENGUE = [(5, "1 a 5", "#DADAEB"), (20, "Hasta 20", "#BCBDDC"), (50, "Hasta 50", "#9E9AC8"),
+                 (100, "Hasta 100", "#807DBA"), (250, "Hasta 250", "#6A51A3"), (500, "Hasta 500", "#54278F"),
+                 (float("inf"), "Más de 500", "#3F007D")]
+
+
+def color_dengue(n) -> str | None:
+    for tope, _, c in ESCALA_DENGUE:
+        if n <= tope:
+            return c
+    return None
+
+
+@st.cache_data(show_spinner="Armando el mapa de ingreso del distrito…")
+def estratos_distrito(uri: str, ubigeo_: str, bounds: tuple) -> gpd.GeoDataFrame:
+    """Manzanas del distrito disueltas por nivel de ingreso (1-5), simplificadas para que el mapa sea liviano."""
+    # Con la .gdb original, "where" + geometría devuelve 0 filas; se filtra por bbox y luego en pandas.
+    mz = pyogrio.read_dataframe(uri, layer="TB_MANZANAS", columns=["ID_ZONA", "ESTR_MZN"], bbox=bounds)
+    mz = mz[mz["ID_ZONA"].astype(str).str.startswith(ubigeo_)]
+    mz["ESTR_MZN"] = pd.to_numeric(mz["ESTR_MZN"], errors="coerce")   # en la .gdb original puede venir como texto
+    mz = mz[mz["ESTR_MZN"].isin(list(NOMBRE_ESTRATO))].copy()
+    mz["ESTR_MZN"] = mz["ESTR_MZN"].astype(int)
+    mz["geometry"] = mz.geometry.make_valid()
+    d = mz.dissolve(by="ESTR_MZN").reset_index()
+    d["geometry"] = d.geometry.simplify(0.00001)
+    d["ingreso"] = d["ESTR_MZN"].map(NOMBRE_ESTRATO)
+    return d[["ESTR_MZN", "ingreso", "geometry"]]
+
+
 # ----------------------------------------------------------------------------
 # Buscador, coordenadas y GPS
 # ----------------------------------------------------------------------------
@@ -540,19 +629,41 @@ def construir_mapa(zonas: gpd.GeoDataFrame, idsels: tuple, punto: dict | None) -
     ).add_to(m)
 
     cols = ["ID_ZONA", "COD", "etiqueta", "n_mz", "dengue", "geometry"]
-    mx_dengue = int(zonas["dengue"].max())
 
     def _estilo_zona(f):
         n = f["properties"].get("dengue") or 0
         if n > 0:
-            return {"fillColor": dengue.color_escala(n, mx_dengue), "color": "#ffffff", "weight": 1, "fillOpacity": 0.8}
-        return {"fillColor": COLOR_ZONA, "color": "#ffffff", "weight": 1, "fillOpacity": 0.4}
+            return {"fillColor": color_dengue(n), "color": "#6b8190", "weight": 1, "fillOpacity": 0.75}
+        return {"fillOpacity": 0, "color": "#6b8190", "weight": 1}
 
-    folium.GeoJson(
-        zonas[cols], name="Zonas censales (color = casos de dengue 2026)",
+    capa_zonas = folium.GeoJson(
+        zonas[cols], name="Zonas censales (color = casos de dengue 2026)", control=False, show=False,
         style_function=_estilo_zona,
         tooltip=folium.GeoJsonTooltip(fields=["COD", "n_mz", "dengue"], aliases=["Zona", "Manzanas", "Casos dengue 2026"]),
     ).add_to(m)
+
+    # Nivel de ingreso de TODO el distrito (apagada al abrir); su leyenda aparece al activarla.
+    capa_ing = folium.FeatureGroup(name="Nivel de ingreso (INEI)", show=False)
+    ing = estratos_distrito(URI, ubigeo, tuple(geom_dist.bounds))
+    if len(ing):
+        folium.GeoJson(
+            ing, style_function=lambda f: {"fillColor": COLOR_ESTRATO.get(int(f["properties"]["ESTR_MZN"]), "#bdbdbd"),
+                                           "color": "#8a8a8a", "weight": 0.3, "fillOpacity": 0.8},
+            tooltip=folium.GeoJsonTooltip(fields=["ingreso"], aliases=["Nivel de ingreso"]),
+        ).add_to(capa_ing)
+    capa_ing.add_to(m)
+    filas_ing = "".join(f'<div class="poi-row on"><span class="est" style="background:{COLOR_ESTRATO[k]}"></span>'
+                        f'<span>{NOMBRE_ESTRATO[k]}</span></div>' for k in NOMBRE_ESTRATO)
+    filas_den = ('<div class="esc"><span class="est" style="background:#fff"></span><span>Sin casos</span></div>'
+                 + "".join(f'<div class="esc"><span class="est" style="background:{c}"></span><span>{t}</span></div>'
+                           for _, t, c in ESCALA_DENGUE))
+    # Leyenda de ingreso: sale y se va con su capa.
+    _JS(
+        f"(function(){{var mp={m.get_name()},ci={capa_ing.get_name()};"
+        "var li=L.control({position:'bottomleft'});li.onAdd=function(){var d=L.DomUtil.create('div','poi-leg');"
+        "d.innerHTML='<div class=\"poi-t\">Nivel de ingreso (INEI)</div>'+"+json.dumps(filas_ing)+";return d;};"
+        "mp.on('overlayadd',function(e){if(e.layer===ci)li.addTo(mp);});"
+        "mp.on('overlayremove',function(e){if(e.layer===ci)li.remove();});})();").add_to(m)
 
     # Código de cada zona (009A…) en su centro; se oculta si el zoom es muy bajo.
     grupo_zonas = folium.FeatureGroup(name="Etiquetas de zonas")
@@ -595,22 +706,80 @@ def construir_mapa(zonas: gpd.GeoDataFrame, idsels: tuple, punto: dict | None) -
         if not idsels:
             lat, lon = punto["lat"], punto["lon"]
             limites = [[lat - 0.004, lon - 0.004], [lat + 0.004, lon + 0.004]]
+    if CAPAS is not None:
+        # Los puntos de interés se activan desde una leyenda de iconos a la izquierda (no desde el control de capas).
+        items = []
+        for tipo, (color, nombre, mostrar, icono) in ESTILO_POI.items():
+            sub_ = CAPAS[CAPAS["tipo"] == tipo]
+            if sub_.empty:
+                continue
+            grupo = folium.FeatureGroup(name=nombre, show=mostrar, control=False)
+            for r_ in sub_.itertuples():
+                tip = f"<b>{html.escape(str(r_.nombre) or tipo)}</b><br>{tipo}"
+                if isinstance(r_.detalle, str) and r_.detalle:
+                    tip += f"<br>{html.escape(r_.detalle)}"
+                ic = folium.DivIcon(html=f'<div class="poi" style="background:{color}">{icono}</div>',
+                                    icon_size=(22, 22), icon_anchor=(11, 11), class_name="poi-wrap")
+                folium.Marker([r_.lat, r_.lon], icon=ic, tooltip=tip, keyboard=False).add_to(grupo)
+            grupo.add_to(m)
+            items.append({"g": grupo.get_name(), "n": nombre, "i": icono, "c": color, "k": len(sub_), "on": mostrar})
+        if items:
+            arr = ",".join("{g:%s,n:%s,i:%s,c:%s,k:%d,on:%s}" % (
+                o["g"], json.dumps(o["n"]), json.dumps(o["i"]), json.dumps(o["c"]), o["k"], "true" if o["on"] else "false")
+                for o in items)
+            _JS(
+                f"(function(){{var mp={m.get_name()},it=[{arr}];var ctl=L.control({{position:'topleft'}});"
+                "ctl.onAdd=function(){var d=L.DomUtil.create('div','poi-leg');"
+                "d.innerHTML='<div class=\"poi-t\">Puntos de interés</div>';"
+                "it.forEach(function(o){var b=L.DomUtil.create('div','poi-row'+(o.on?' on':''),d);"
+                "b.innerHTML='<span class=\"poi\" style=\"background:'+o.c+'\">'+o.i+'</span><span>'+o.n+' <i>('+o.k+')</i></span>';"
+                "b.onclick=function(){if(mp.hasLayer(o.g)){mp.removeLayer(o.g);b.classList.remove('on');}"
+                "else{mp.addLayer(o.g);b.classList.add('on');}};});"
+                "L.DomEvent.disableClickPropagation(d);return d;};ctl.addTo(mp);})();").add_to(m)
     if DENG is not None:
         pd_ = DENG[DENG["ubigeo"] == ubigeo]
-        for tipo, nombre, color, mostrar in (
-                (dengue.GEO, "Dengue 2026 · casos georreferenciados", "#b30000", True),
-                (dengue.REF, "Dengue 2026 · ubicación referencial (centro poblado)", "#6a3d9a", False)):
-            grupo = folium.FeatureGroup(name=nombre, show=mostrar)
-            for la, lo, n in zip(pd_.loc[pd_["tipo"] == tipo, "lat"], pd_.loc[pd_["tipo"] == tipo, "lon"],
-                                 pd_.loc[pd_["tipo"] == tipo, "casos"]):
-                folium.CircleMarker([la, lo], radius=3 + 1.6 * math.sqrt(n), color=color, weight=1, fill=True,
-                                    fill_color=color, fill_opacity=0.55,
-                                    tooltip=f"{n} caso(s) en este punto").add_to(grupo)
-            grupo.add_to(m)
+        g_geo = folium.FeatureGroup(name="Dengue 2026 · casos georreferenciados", show=False, control=False)
+        for la, lo, n in zip(pd_.loc[pd_["tipo"] == dengue.GEO, "lat"], pd_.loc[pd_["tipo"] == dengue.GEO, "lon"],
+                             pd_.loc[pd_["tipo"] == dengue.GEO, "casos"]):
+            t = 20 + min(14, round(2.5 * math.sqrt(n)))
+            ic = folium.DivIcon(html=f'<div class="dz" style="font-size:{t - 8}px">🦟</div>',
+                                icon_size=(t, t), icon_anchor=(t // 2, t // 2), class_name="poi-wrap")
+            folium.Marker([la, lo], icon=ic, tooltip=f"{n} caso(s) de dengue en este punto", keyboard=False).add_to(g_geo)
+        g_geo.add_to(m)
+        g_ref = folium.FeatureGroup(name="Dengue 2026 · ubicación referencial (centro poblado)", show=False, control=False)
+        for la, lo, n in zip(pd_.loc[pd_["tipo"] == dengue.REF, "lat"], pd_.loc[pd_["tipo"] == dengue.REF, "lon"],
+                             pd_.loc[pd_["tipo"] == dengue.REF, "casos"]):
+            folium.CircleMarker([la, lo], radius=3 + 1.6 * math.sqrt(n), color="#555555", weight=1, fill=True,
+                                fill_color="#999999", fill_opacity=0.5,
+                                tooltip=f"{n} caso(s), ubicación referencial").add_to(g_ref)
+        g_ref.add_to(m)
+        filas_sw = [(capa_zonas.get_name(), "Zonas coloreadas por casos", "▦", False),
+                    (g_geo.get_name(), "Casos georreferenciados", "🦟", False),
+                    (g_ref.get_name(), "Ubicación referencial", "●", False)]
+        arr = ",".join("{g:%s,n:%s,i:%s,on:%s}" % (g, json.dumps(n), json.dumps(i), "true" if on else "false")
+                       for g, n, i, on in filas_sw)
+        _JS(
+            f"(function(){{var mp={m.get_name()},it=[{arr}];var ctl=L.control({{position:'bottomright'}});"
+            "ctl.onAdd=function(){var d=L.DomUtil.create('div','poi-leg');"
+            "d.innerHTML='<div class=\"poi-t\">Dengue 2026</div>';var esc=null;"
+            "it.forEach(function(o,k){var b=L.DomUtil.create('div','poi-row'+(o.on?' on':''),d);"
+            "b.innerHTML='<span class=\"sw\">'+o.i+'</span><span>'+o.n+'</span>';"
+            "b.onclick=function(){if(mp.hasLayer(o.g)){mp.removeLayer(o.g);b.classList.remove('on');}"
+            "else{mp.addLayer(o.g);b.classList.add('on');}"
+            "if(k===0&&esc){esc.style.display=mp.hasLayer(o.g)?'block':'none';}};});"
+            "esc=L.DomUtil.create('div','',d);esc.style.display=mp.hasLayer(it[0].g)?'block':'none';esc.innerHTML='<div class=\"poi-t\" style=\"margin-top:6px\">Casos por zona</div>'+"
+            + json.dumps(filas_den) + ";"
+            "L.DomEvent.disableClickPropagation(d);return d;};ctl.addTo(mp);})();").add_to(m)
     folium.LayerControl(collapsed=True).add_to(m)
     # Estilo de las etiquetas y visibilidad según el zoom (zonas desde 12, manzanas desde 16).
     m.get_root().header.add_child(folium.Element(
-        "<style>.lbl-wrap{background:transparent;border:0}"
+        "<style>.lbl-wrap{background:transparent;border:0}.poi-wrap{background:transparent;border:0}"
+        ".poi{width:22px;height:22px;border-radius:50%;border:1.5px solid #333;display:inline-flex;align-items:center;"
+        "justify-content:center;font-size:13px;line-height:1;box-sizing:border-box}"
+        ".poi-leg{background:#fff;padding:6px 8px;border-radius:6px;box-shadow:0 1px 5px rgba(0,0,0,.4);font:12px Arial,sans-serif}"
+        ".poi-t{font-weight:700;color:#155240;margin-bottom:4px}"
+        ".poi-row{display:flex;align-items:center;gap:6px;cursor:pointer;padding:2px 4px;border-radius:4px;opacity:.45}"
+        ".dz{width:100%;height:100%;border-radius:50%;background:rgba(255,255,255,.9);border:2px solid #54278F;display:flex;align-items:center;justify-content:center;line-height:1;box-sizing:border-box}.sw{width:20px;text-align:center}.esc{display:flex;align-items:center;gap:6px;padding:0 4px}.est{width:16px;height:12px;border:1px solid #555;display:inline-block}.poi-row.on{opacity:1;background:#eef6ef}.poi-row i{color:#777;font-style:normal}"
         ".lbl{position:absolute;transform:translate(-50%,-50%);white-space:nowrap;pointer-events:none;"
         "font-family:system-ui,sans-serif;text-shadow:-1px -1px 0 #fff,1px -1px 0 #fff,"
         "-1px 1px 0 #fff,1px 1px 0 #fff,0 0 3px #fff}"
@@ -620,16 +789,15 @@ def construir_mapa(zonas: gpd.GeoDataFrame, idsels: tuple, punto: dict | None) -
         ".hide-zona .lbl-zona,.hide-mz .lbl-mz{display:none}"
         ".leaflet-container:not(.hide-mz) .lbl-zona.sel{display:none}</style>"))
     nm = m.get_name()
-    m.get_root().script.add_child(folium.Element(
-        f"(function(){{var mp={nm};function f(){{var z=mp.getZoom(),c=mp.getContainer();"
+    _JS(f"(function(){{var mp={nm};function f(){{var z=mp.getZoom(),c=mp.getContainer();"
         f"c.classList.toggle('hide-zona',z<12);c.classList.toggle('hide-mz',z<16);}}"
-        f"mp.on('zoomend',f);f();}})();"))
+        f"mp.on('zoomend',f);f();}})();").add_to(m)
     m.fit_bounds(limites, padding=(20, 20), max_zoom=18)
     # El iframe puede cambiar de tamaño después de crear el mapa: reencuadrar al terminar de cargar.
     nm = m.get_name()
-    m.get_root().script.add_child(folium.Element(
-        f"setTimeout(function(){{{nm}.invalidateSize();"
-        f"{nm}.fitBounds({limites},{{padding:[20,20],maxZoom:18}});}},500);"))
+    lim_js = json.dumps([[float(v) for v in p_] for p_ in limites])
+    _JS(f"setTimeout(function(){{{nm}.invalidateSize();"
+        f"{nm}.fitBounds({lim_js},{{padding:[20,20],maxZoom:18}});}},500);").add_to(m)
     return m
 
 
@@ -646,58 +814,4 @@ st_folium(mapa, height=640, use_container_width=True, returned_objects=[], key=c
 
 st.caption("Capas: marco censal INEI (distritos, zonas, manzanas, ejes viales). "
            "Direcciones: servicio de búsqueda de GEOPERÚ.")
-
-
-# ----------------------------------------------------------------------------
-# Dengue 2026 por zona censal (mapa de calor de la DGE/CDC Perú)
-# ----------------------------------------------------------------------------
-st.divider()
-st.subheader(f"Dengue 2026 por zona censal · {dname}")
-if DENG is None:
-    st.info("No encontré data/dengue_dge_2026.csv. Revisa la sección «Dengue 2026» del LEEME para generarlo.")
-else:
-    R = dengue.resumen(DENG, ubigeo)
-    fila_meta = DENG_META[DENG_META["ubigeo"] == ubigeo]
-    meta = fila_meta.iloc[0] if len(fila_meta) else None
-    k1, k2, k3, k4 = st.columns(4)
-    if meta is not None:
-        k1.metric("Casos notificados (DGE)", fmt(meta["notificados"]))
-        k2.metric("Georreferenciados", f"{fmt(meta['georreferenciados'])} · {100 * meta['georreferenciados'] / meta['notificados']:.0f} %")
-    else:
-        k1.metric("Georreferenciados", fmt(R["georref"]))
-    k3.metric("Dentro de zonas del distrito", fmt(R["georref_en_zonas"]))
-    k4.metric("Solo ubicación referencial", fmt(R["referencial"]))
-
-    tz = Z.loc[Z["dengue"] > 0, ["COD", "dengue", "n_mz"]].sort_values("dengue", ascending=False).reset_index(drop=True)
-    tz["por_100_manzanas"] = (100 * tz["dengue"] / tz["n_mz"].where(tz["n_mz"] > 0)).round(1)
-    tz.columns = ["Zona", "Casos dengue 2026", "Manzanas", "Casos por 100 manzanas"]
-    if tz.empty:
-        st.info(f"Ningún caso georreferenciado de {dname} cae dentro de sus zonas censales.")
-    else:
-        g1, g2 = st.columns([1, 1])
-        with g1:
-            st.markdown("**Zonas con más casos**")
-            st.bar_chart(tz.head(15).set_index("Zona")["Casos dengue 2026"], color="#b30000")
-        with g2:
-            st.markdown(f"**Detalle ({len(tz)} zonas con casos)**")
-            st.dataframe(tz, hide_index=True, height=330, **ANCHO_DF)
-        st.download_button("⬇️ Descargar casos por zona (CSV)", tz.to_csv(index=False).encode("utf-8-sig"),
-                           file_name=f"dengue2026_zonas_{dname.lower().replace(' ', '_')}.csv", mime="text/csv")
-
-    notas = []
-    if R["georref_fuera"]:
-        notas.append(f"{fmt(R['georref_fuera'])} caso(s) georreferenciado(s) de {dname} caen fuera de las zonas censales "
-                     "de este distrito (otro distrito o fuera del marco) y no se cuentan por zona.")
-    if R["puntos_coinc_altas"]:
-        notas.append(f"{R['puntos_coinc_altas']} punto(s) concentran 10 o más casos en la misma coordenada "
-                     f"(máximo {fmt(R['casos_max_punto'])}): suele ser una dirección incompleta ubicada en una calle o lote, "
-                     "así que el conteo de esa zona puede estar inflado.")
-    if R["referencial"]:
-        notas.append(f"{fmt(R['referencial'])} caso(s) solo tienen ubicación referencial (centro poblado o establecimiento "
-                     "que notificó); no se asignan a una zona. Se pueden ver como capa aparte en el mapa.")
-    for n_ in notas:
-        st.caption("⚠️ " + n_)
-    if meta is not None:
-        st.caption(f"Fuente: Mapa de calor de dengue, DGE/CDC Perú (casos autóctonos confirmados y probables). "
-                   f"Período {meta['desde']} a {meta['hasta']}, corte {meta['corte']}; datos extraídos el {meta['extraido']}. "
-                   "El mapa solo permite consultar desde el 2026-07-01. Color de las zonas: más oscuro = más casos.")
+st.caption("Puntos de interés: actívalos en la leyenda de iconos a la izquierda del mapa. Nivel de ingreso: activa «Nivel de ingreso (INEI)» en el control de capas (aparece su leyenda). Comedores y ollas: MIDIS (nombre y ubicación).")

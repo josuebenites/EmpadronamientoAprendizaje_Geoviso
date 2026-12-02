@@ -72,3 +72,12 @@ Si el mapa muestra «Too Many Users», espera unos minutos. Si la DGE cambia la 
 2. Commit de `data/dengue_dge_2026.csv` y `data/dengue_dge_2026_meta.csv` (y de cualquier cambio de código) y push a `main`.
 3. Streamlit Community Cloud redespliega solo al detectar el push; si no, usa «Reboot app» en el panel de la app.
 Ojo: el repositorio es público y esos CSV traen las coordenadas exactas de los casos, tal como las muestra el mapa de la DGE.
+
+## Capas de interés y nivel de ingreso
+
+- Puntos de interés (leyenda de iconos a la izquierda del mapa): comedores populares, ollas comunes (MIDIS), colegios (MINEDU),
+  parroquias, parques y mercados (OpenStreetMap y puntos manuales). De comedores y ollas solo se publica nombre y coordenadas.
+- Nivel de ingreso por manzana (INEI 2020, estratos 1 Bajo a 5 Alto): capa «Nivel de ingreso (INEI)» del control de capas.
+- Dengue 2026: panel abajo a la derecha; viene apagado y la persona lo activa.
+- `data/capas_interes.csv` se genera con `python preparar_capas.py "<ruta a 02_Despliegue_manzanas/01_Data>"`
+  (necesita las fuentes locales de Box). Solo hay que regenerarlo si cambian los insumos.
